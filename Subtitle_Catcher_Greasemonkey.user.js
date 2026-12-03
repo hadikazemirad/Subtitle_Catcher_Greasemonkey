@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         Subtitle Catcher — Greasemonkey
 // @namespace    https://github.com/hadikazemirad/Subtitle-Catcher
-// @version      2.1.17-gm4
+// @version      2.1.18-gm4
 // @description  Find direct media, convert WebVTT subtitles and WOFF1 fonts.
 // @match        *://*/*
 // @grant        GM_download
+// @grant        GM.download
 // @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
 // @grant        GM_getValue
@@ -29,7 +30,7 @@ const TXT = {
 let lang = 'fa';
 try { lang = GM_getValue('sc_lang', 'fa') || 'fa'; } catch (_) {}
 const tr = k => (TXT[lang] || TXT.fa)[k] || TXT.fa[k] || k;
-const state = { panel:null, button:null, busy:false, observer:null, started:false };
+const state = { panel:null, button:null, busy:false, observer:null, started:false, loadedFontFamilies:new Set() };
 const found = {subtitles:new Map(), videos:new Map(), fonts:new Map(), audio:new Map(), posters:new Map()};
 const abs = value => { try { return new URL(value, location.href).href; } catch (_) { return ''; } };
 const isHLS = u => /\.m3u8(?:$|[?#])/i.test(u) || /(?:mpegurl|application\/vnd\.apple\.mpegurl)/i.test(u);
@@ -40,7 +41,7 @@ function classify(url, mime='') {
   if (!u || isHLS(u)) return null;
   const s = `${u} ${mime}`.toLowerCase();
   if (SUB_EXT.test(u) || /(?:text\/vtt|subrip|subtitle|ttml)/i.test(mime)) return 'subtitles';
-  if (FONT_EXT.test(u) || /font\/|woff|truetype|opentype/i.test(mime)) return 'fonts';
+  if (FONT_EXT.test(u) || /font(?:\/|$)|woff|truetype|opentype/i.test(mime)) return 'fonts';
   if (VIDEO_EXT.test(u) || /^video\/(?!mp2t)/i.test(mime)) return 'videos';
   if (AUDIO_EXT.test(u) || /^audio\//i.test(mime)) return 'audio';
   return null;
@@ -53,7 +54,6 @@ function add(kind, url, label='') {
   if (!found[kind].has(key)) found[kind].set(key,{url:u,label:label || u.split('/').pop() || kind});
 }
 function scanDOM() {
-  // Explicit media and track elements
   document.querySelectorAll('track[src]').forEach(e=>add('subtitles',e.src,e.label||e.srclang||'subtitle'));
   document.querySelectorAll('video, audio, source').forEach(e=>{
     const u=e.currentSrc||e.src||e.getAttribute('src');
@@ -64,7 +64,6 @@ function scanDOM() {
   });
   document.querySelectorAll('video[poster]').forEach(e=>add('posters',e.poster,'Video poster'));
   document.querySelectorAll('meta[property="og:image"],meta[name="twitter:image"]').forEach(e=>add('posters',e.content,'Page image'));
-  // Links, preload links and source attributes
   document.querySelectorAll('[src],[href]').forEach(e=>{
     const u=e.getAttribute('src')||e.getAttribute('href');
     if (!u) return;
@@ -75,26 +74,24 @@ function scanDOM() {
     if (!kind && (as==='font' || rel.includes('preload') && FONT_EXT.test(u))) kind='fonts';
     if (kind) add(kind,u,e.getAttribute('label')||e.getAttribute('title')||'');
   });
-  // CSS text and accessible CSSOM @font-face declarations
   document.querySelectorAll('style').forEach(e=>scanCSS(e.textContent||'',location.href));
   document.querySelectorAll('link[rel~="stylesheet"][href]').forEach(e=>{
-    try {
-      const sheet=e.sheet;
-      if (sheet && sheet.cssRules) scanRules(sheet.cssRules);
-    } catch (_) {}
+    try { if (e.sheet && e.sheet.cssRules) scanRules(e.sheet.cssRules); } catch (_) {}
+    scanExternalCSS(e.href);
   });
   try {
     for (const entry of performance.getEntriesByType('resource')) {
-      const kind=classify(entry.name,entry.initiatorType==='css'?'font':'');
-      if (kind) add(kind,entry.name,entry.initiatorType||'network resource');
+      const initiator=String(entry.initiatorType||'').toLowerCase();
+      const kind=(initiator==='css'||initiator==='font')?'fonts':classify(entry.name);
+      if (kind) add(kind,entry.name,initiator||'network resource');
     }
   } catch (_) {}
-  // FontFaceSet includes loaded faces even when URL is not obvious in DOM.
+  // FontFace.family is a family name, not a downloadable URL.
   try {
     if (document.fonts && document.fonts.forEach) {
       document.fonts.forEach(face=>{
-        const m=String(face.family||'').replace(/["']/g,'');
-        if (m) add('fonts',`font-family:${encodeURIComponent(m)}`,`Loaded font: ${m}`);
+        const family=String(face.family||'').replace(/["']/g,'');
+        if (family) state.loadedFontFamilies.add(family);
       });
     }
   } catch (_) {}
@@ -108,14 +105,38 @@ function scanRules(rules) {
   } catch (_) {}
 }
 function scanCSS(css, base) {
-  const re=/url\(\s*(['"]?)(.*?)\1\s*\)/gi;
-  let m;
-  while ((m=re.exec(css))) {
+  // Extract every source URL inside @font-face, including extensionless URLs.
+  const blocks=String(css||'').match(/@font-face\s*\{[^}]*\}/gi)||[];
+  const extract=(text,label)=>{
+    const re=/url\(\s*(['"]?)(.*?)\1\s*\)/gi; let m;
+    while((m=re.exec(text))){
+      const raw=m[2].trim();
+      if(!raw||/^(?:data:|blob:)/i.test(raw))continue;
+      try{add('fonts',new URL(raw,base).href,label);}catch(_){}
+    }
+  };
+  blocks.forEach(block=>extract(block,'CSS @font-face font'));
+  // Also catch explicit font extensions in preload/other CSS declarations.
+  const re=/url\(\s*(['"]?)(.*?)\1\s*\)/gi; let m;
+  while((m=re.exec(String(css||'')))){
     const raw=m[2].trim();
-    if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) continue;
-    const u=abs(new URL(raw,base).href);
-    if (FONT_EXT.test(u)) add('fonts',u,'CSS font');
+    if(!raw||/^(?:data:|blob:)/i.test(raw))continue;
+    try{const u=new URL(raw,base).href;if(FONT_EXT.test(u))add('fonts',u,'CSS font resource');}catch(_){}
   }
+}
+async function scanExternalCSS(url,depth=0,seen=new Set()){
+  if(depth>2||seen.has(url))return;
+  seen.add(url);
+  try{
+    const response=await gmFetch(url,'text');
+    const css=response.responseText||'';
+    scanCSS(css,url);
+    if (state.panel && state.panel.isConnected) render();
+    const imports=/@import\s+(?:url\(\s*)?(['"])(.*?)\1\s*\)?/gi;let m;
+    while((m=imports.exec(css))){
+      try{await scanExternalCSS(new URL(m[2],url).href,depth+1,seen);}catch(_){}
+    }
+  }catch(_){}
 }
 function scanPerformance() {
   try {
@@ -131,13 +152,49 @@ function make(tag, attrs={}, text='') {
   if (text) e.textContent=text;
   return e;
 }
-function download(item) {
-  const filename=(item.label||'download').replace(/[\\/:*?"<>|]+/g,'_').slice(0,120);
-  try {
-    GM_download({url:item.url,name:filename,saveAs:true,onerror:e=>alert('Download failed: '+(e.error||'unknown error'))});
-  } catch (e) {
-    window.open(item.url,'_blank','noopener');
+async function download(item) {
+  if (item.kind === 'fonts') {
+    try {
+      const r=await gmFetch(item.url,'arraybuffer');
+      const mime=r.responseHeaders&&(/content-type:\s*([^;\r\n]+)/i.exec(r.responseHeaders)||[])[1]||'';
+      const base=(fileBase(item.url)||'font').slice(0,120);
+      const ext=fontExtension(item.url,mime);
+      const name=/\.[a-z0-9]{2,6}$/i.test(base)?base:base+ext;
+      saveBlob(new Blob([r.response],{type:mime||'application/octet-stream'}),name);
+      return;
+    } catch(e) {
+      console.warn('[Subtitle Catcher] Font fetch failed; trying download manager',e);
+    }
   }
+  const ext=fontExtension(item.url);
+  const filename=(fileBase(item.url)||item.label||'download').slice(0,120)+(ext&&!/\.[a-z0-9]{2,6}$/i.test(fileBase(item.url))?ext:'');
+  const modern=typeof GM!=='undefined'&&GM&&typeof GM.download==='function'?GM.download.bind(GM):null;
+  const legacy=typeof GM_download==='function'?GM_download:null;
+  if(modern){
+    try{await modern({url:item.url,name:filename,saveAs:true});return;}
+    catch(e){console.warn('[Subtitle Catcher] GM.download failed; trying fallback',e);}
+  }
+  if(legacy){
+    try{
+      await new Promise((resolve,reject)=>legacy({url:item.url,name:filename,saveAs:true,onload:resolve,onerror:e=>reject(new Error(e&&e.error||'GM_download failed'))}));
+      return;
+    }catch(e){console.warn('[Subtitle Catcher] GM_download failed; trying Blob fallback',e);}
+  }
+  try{
+    const r=await gmFetch(item.url,'arraybuffer');
+    const mime=r.responseHeaders&&(/content-type:\s*([^;\r\n]+)/i.exec(r.responseHeaders)||[])[1]||'application/octet-stream';
+    saveBlob(new Blob([r.response],{type:mime}),filename);
+  }catch(e){alert('دانلود ناموفق بود: '+(e.message||e));}
+}
+function fontExtension(url,mime=''){
+  const m=String(url).match(/\.(woff2?|ttf|otf|eot|ttc|otc)(?:[?#]|$)/i);
+  if(m)return '.'+m[1].toLowerCase();
+  const t=String(mime).toLowerCase();
+  if(t.includes('woff2'))return '.woff2';
+  if(t.includes('woff'))return '.woff';
+  if(t.includes('opentype'))return '.otf';
+  if(t.includes('truetype'))return '.ttf';
+  return '';
 }
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); }
@@ -243,7 +300,7 @@ function section(root, key, title) {
     const row=make('div',{style:'background:#1e293b;border-radius:7px;padding:7px;margin:5px 0;'});
     row.append(make('div',{style:'font-size:11px;direction:ltr;word-break:break-all;color:#bfdbfe;'},item.label||item.url));
     const actions=make('div',{style:'display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;'});
-    const dl=make('button',{type:'button'},tr('download')); dl.onclick=()=>download(item); actions.append(dl);
+    const dl=make('button',{type:'button'},tr('download')); dl.onclick=()=>download({...item,kind:key}); actions.append(dl);
     const cp=make('button',{type:'button'},tr('copy')); cp.style.background='#475569'; cp.onclick=()=>copy(item.url); actions.append(cp);
     if(key==='subtitles' && /\.vtt(?:$|[?#])/i.test(item.url)){
       const srt=make('button',{type:'button'},tr('convertSrt'));srt.style.background='#0f766e';srt.onclick=async()=>{srt.disabled=true;try{await convertSubtitle(item,'srt');}catch(e){alert('SRT: '+e.message);}finally{srt.disabled=false;}};actions.append(srt);
