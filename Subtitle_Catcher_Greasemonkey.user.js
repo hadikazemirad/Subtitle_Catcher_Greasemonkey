@@ -1,21 +1,17 @@
 // ==UserScript==
 // @name         Subtitle Catcher — Greasemonkey
 // @namespace    https://github.com/hadikazemirad/Subtitle-Catcher
-// @version      2.1.18-gm4
+// @version      2.1.23-gm4
 // @description  Find direct media, convert WebVTT subtitles and WOFF1 fonts.
 // @match        *://*/*
-// @grant        GM_download
-// @grant        GM.download
-// @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
-// @grant        GM_getValue
-// @grant        GM_setValue
-// @grant        GM_registerMenuCommand
-// @connect      *
+// @grant        GM.getValue
+// @grant        GM.setValue
+// @grant        GM.registerMenuCommand
 // @run-at       document-start
 // ==/UserScript==
 
-(() => {
+(async () => {
 'use strict';
 
 const ID = 'subtitle-catcher-gm';
@@ -28,7 +24,11 @@ const TXT = {
   en: {button:'🎬 Subtitle Catcher', title:'Subtitle Catcher & Page Resources', scan:'Scanning…', again:'Rescan', close:'Close', subtitles:'Subtitles', videos:'Direct video files', fonts:'Fonts', audio:'Audio', posters:'Images / posters', download:'Download', copy:'Copy URL', convertSrt:'Convert to SRT', convertAss:'Convert with styling (ASS)', convertFont:'Convert WOFF to TTF/OTF', styleInfo:'Inspect color and position', none:'Nothing found. Play the video and scan again.', note:'HLS/M3U8 is intentionally excluded. WOFF1 conversion is supported; WOFF2 is not converted in this version.', menu:'Open Subtitle Catcher'}
 };
 let lang = 'fa';
-try { lang = GM_getValue('sc_lang', 'fa') || 'fa'; } catch (_) {}
+try {
+  if (typeof GM !== 'undefined' && typeof GM.getValue === 'function') {
+    lang = (await GM.getValue('sc_lang', 'fa')) || 'fa';
+  }
+} catch (_) {}
 const tr = k => (TXT[lang] || TXT.fa)[k] || TXT.fa[k] || k;
 const state = { panel:null, button:null, busy:false, observer:null, started:false, loadedFontFamilies:new Set() };
 const found = {subtitles:new Map(), videos:new Map(), fonts:new Map(), audio:new Map(), posters:new Map()};
@@ -153,38 +153,33 @@ function make(tag, attrs={}, text='') {
   return e;
 }
 async function download(item) {
-  if (item.kind === 'fonts') {
+  if (item.kind === 'videos') {
     try {
-      const r=await gmFetch(item.url,'arraybuffer');
-      const mime=r.responseHeaders&&(/content-type:\s*([^;\r\n]+)/i.exec(r.responseHeaders)||[])[1]||'';
-      const base=(fileBase(item.url)||'font').slice(0,120);
-      const ext=fontExtension(item.url,mime);
-      const name=/\.[a-z0-9]{2,6}$/i.test(base)?base:base+ext;
-      saveBlob(new Blob([r.response],{type:mime||'application/octet-stream'}),name);
-      return;
-    } catch(e) {
-      console.warn('[Subtitle Catcher] Font fetch failed; trying download manager',e);
+      const a = document.createElement('a');
+      a.href = item.url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.style.display = 'none';
+      document.documentElement.append(a);
+      a.click();
+      a.remove();
+    } catch (e) {
+      alert('باز کردن لینک ویدئو ناموفق بود: ' + (e.message || e));
     }
+    return;
   }
-  const ext=fontExtension(item.url);
-  const filename=(fileBase(item.url)||item.label||'download').slice(0,120)+(ext&&!/\.[a-z0-9]{2,6}$/i.test(fileBase(item.url))?ext:'');
-  const modern=typeof GM!=='undefined'&&GM&&typeof GM.download==='function'?GM.download.bind(GM):null;
-  const legacy=typeof GM_download==='function'?GM_download:null;
-  if(modern){
-    try{await modern({url:item.url,name:filename,saveAs:true});return;}
-    catch(e){console.warn('[Subtitle Catcher] GM.download failed; trying fallback',e);}
+
+  const mimeFallback = item.kind === 'fonts' ? 'application/octet-stream' : 'application/octet-stream';
+  const ext = item.kind === 'fonts' ? fontExtension(item.url) : '';
+  const base = (fileBase(item.url) || item.label || 'download').slice(0, 120);
+  const filename = /\.[a-z0-9]{2,6}$/i.test(base) ? base : base + ext;
+  try {
+    const r = await gmFetch(item.url, 'arraybuffer');
+    const mime = (r.responseHeaders && (/content-type:\s*([^;\r\n]+)/i.exec(r.responseHeaders) || [])[1]) || mimeFallback;
+    saveBlob(new Blob([r.response], {type:mime}), filename);
+  } catch (e) {
+    alert('دانلود ناموفق بود: ' + (e.message || e));
   }
-  if(legacy){
-    try{
-      await new Promise((resolve,reject)=>legacy({url:item.url,name:filename,saveAs:true,onload:resolve,onerror:e=>reject(new Error(e&&e.error||'GM_download failed'))}));
-      return;
-    }catch(e){console.warn('[Subtitle Catcher] GM_download failed; trying Blob fallback',e);}
-  }
-  try{
-    const r=await gmFetch(item.url,'arraybuffer');
-    const mime=r.responseHeaders&&(/content-type:\s*([^;\r\n]+)/i.exec(r.responseHeaders)||[])[1]||'application/octet-stream';
-    saveBlob(new Blob([r.response],{type:mime}),filename);
-  }catch(e){alert('دانلود ناموفق بود: '+(e.message||e));}
 }
 function fontExtension(url,mime=''){
   const m=String(url).match(/\.(woff2?|ttf|otf|eot|ttc|otc)(?:[?#]|$)/i);
@@ -204,20 +199,24 @@ async function copy(text) {
   }
 }
 function gmFetch(url, responseType='text') {
-  // Greasemonkey 4+ exposes GM.xmlHttpRequest; older managers use GM_xmlhttpRequest.
-  const request = typeof GM_xmlhttpRequest === 'function'
-    ? GM_xmlhttpRequest
-    : (typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function'
-        ? GM.xmlHttpRequest.bind(GM) : null);
-  if (!request) return Promise.reject(new Error('Greasemonkey request API unavailable. Check @grant GM.xmlHttpRequest.'));
+  if (typeof GM === 'undefined' || typeof GM.xmlHttpRequest !== 'function') {
+    return Promise.reject(new Error('GM.xmlHttpRequest در Greasemonkey در دسترس نیست؛ مجوز اسکریپت را بررسی کنید.'));
+  }
   return new Promise((resolve, reject) => {
     try {
-      request({ method:'GET', url, responseType,
-        onload:r => r.status >= 200 && r.status < 300 ? resolve(r) : reject(new Error('HTTP ' + r.status)),
-        onerror:() => reject(new Error('Network error')),
-        ontimeout:() => reject(new Error('Timeout'))
+      GM.xmlHttpRequest({
+        method: 'GET',
+        url,
+        responseType,
+        onload: r => r.status >= 200 && r.status < 300
+          ? resolve(r)
+          : reject(new Error('HTTP ' + r.status + (r.statusText ? ' ' + r.statusText : ''))),
+        onerror: () => reject(new Error('خطای شبکه در دریافت فایل')),
+        ontimeout: () => reject(new Error('مهلت درخواست تمام شد'))
       });
-    } catch (error) { reject(error); }
+    } catch (error) {
+      reject(error);
+    }
   });
 }
 function saveBlob(blob, filename) {
@@ -333,7 +332,7 @@ function showPanel() {
   top.append(make('strong',{},tr('title')));
   const controls=make('div',{style:'display:flex;gap:6px;'});
   const langBtn=make('button',{type:'button'},lang==='fa'?'EN':'فا');
-  langBtn.onclick=()=>{lang=lang==='fa'?'en':'fa';try{GM_setValue('sc_lang',lang)}catch(_){};panel.remove();state.panel=null;showPanel();};
+  langBtn.onclick=async()=>{lang=lang==='fa'?'en':'fa';try{if(typeof GM!=='undefined'&&GM.setValue)await GM.setValue('sc_lang',lang)}catch(_){};panel.remove();state.panel=null;showPanel();};
   const scanBtn=make('button',{type:'button'},tr('again')); scanBtn.onclick=()=>runScan();
   const close=make('button',{type:'button'},'×'); close.onclick=()=>panel.remove();
   controls.append(langBtn,scanBtn,close);top.append(controls);panel.append(top);
@@ -382,7 +381,7 @@ function boot() {
 }
 function registerMenu() {
   try {
-    if (typeof GM_registerMenuCommand==='function') GM_registerMenuCommand(tr('menu'),()=>{showPanel();runScan();});
+    if (typeof GM !== 'undefined' && typeof GM.registerMenuCommand === 'function') GM.registerMenuCommand(tr('menu'),()=>{showPanel();runScan();});
   } catch (_) {}
 }
 registerMenu();
